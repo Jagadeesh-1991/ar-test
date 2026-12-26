@@ -1,0 +1,89 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>AR drift test</title>
+<style>
+*{box-sizing:border-box}body{margin:0;font:17px/1.45 system-ui,sans-serif;background:#fff;color:#17202a;padding:18px;max-width:640px}
+h1{font-size:26px;margin:0 0 6px}h2{font-size:19px;margin:22px 0 6px}
+button,select,input{font:inherit;min-height:48px;border-radius:8px;border:1px solid #9aa7b4;padding:8px 14px;background:#fff;color:#17202a}
+button.main{background:#1f3a5f;color:#fff;border-color:#1f3a5f;font-weight:600;width:100%}button:disabled{opacity:.4}
+label{display:block;margin:10px 0 4px}#status{padding:10px 12px;background:#eef3f8;border-radius:8px}
+table{border-collapse:collapse;width:100%;font-size:15px}td,th{text-align:right;padding:5px;border-bottom:1px solid #d7dee5}td:first-child,th:first-child{text-align:left}
+.row{display:flex;gap:8px;flex-wrap:wrap}.row>*{flex:1 1 130px}
+#ov{display:none}#ov.on{display:flex;position:fixed;inset:0;flex-direction:column;justify-content:space-between;padding:16px;color:#fff}
+#ov .box{background:rgba(10,20,32,.82);border-radius:12px;padding:14px;color:#fff}#ov .big{font-size:30px;font-weight:700}
+textarea{width:100%;height:120px;font:12px monospace}
+</style></head><body>
+<h1>AR drift test</h1>
+<p>The phone measures its own position while it is moved to marks at known distances. Nothing is uploaded; the readings stay on this phone.</p>
+<p id="status">Checking this phone…</p>
+<label for="light">Light</label><select id="light"><option value="bright">Bright (lights on or daylight)</option><option value="dim">Dim (some lights off)</option></select>
+<label for="place">Place (for example: college corridor)</label><input id="place" style="width:100%">
+<p><button id="start" class="main" disabled>Start walk <span id="wn">1</span></button></p>
+<h2>Readings</h2><p id="count">No readings yet.</p><div id="tab"></div>
+<div class="row"><button id="csv">Download CSV</button><button id="copy">Copy CSV</button><button id="undo">Delete last walk</button></div>
+<p id="msg" role="status"></p><textarea id="out" readonly aria-label="CSV text" hidden></textarea>
+<div id="ov"><div class="box"><div id="track">Tracking…</div><div>Place the phone at the mark</div><div class="big" id="mark">0 m</div><div id="live"></div></div>
+<div class="box"><p id="hint" style="margin:0 0 10px">Hold still for one second, then press Record.</p><button id="rec" class="main">Record</button><div class="row" style="margin-top:10px"><button id="redo">Redo last mark</button><button id="stop">Cancel walk</button></div></div></div>
+<script>
+{
+const MARKS=[0,1,2,4,8,12,20],KEY='ar-drift-v1',$=i=>document.getElementById(i)
+let data=[];try{data=JSON.parse(localStorage.getItem(KEY)||'[]')}catch(e){}
+let session=null,space=null,gl=null,cur=[],buf=[],path=0,last=null,lost=0,saved=false,wasTracking=true,started=0
+const save=()=>{try{localStorage.setItem(KEY,JSON.stringify(data))}catch(e){$('msg').textContent='This browser does not keep data. Copy the CSV before closing the page.'}}
+const next=()=>data.reduce((a,r)=>Math.max(a,r.walk),0)+1
+const HEAD=['walk','time','light','place','mark_m','x','y','z','qx','qy','qz','qw','spread_mm','path_m','lost_frames','seconds','device']
+const text=()=>[HEAD.join(',')].concat(data.map(r=>HEAD.map(k=>{const v=String(r[k]??'');return /[",\n]/.test(v)?'"'+v.replace(/"/g,'""')+'"':v}).join(','))).join('\n')
+const hd=(a,b)=>Math.hypot(a.x-b.x,a.z-b.z)
+function show(){
+  const n=next();$('wn').textContent=n;const w=[...new Set(data.map(r=>r.walk))]
+  $('count').textContent=data.length?w.length+' of 20 walks, '+data.length+' readings.':'No readings yet.'
+  $('tab').textContent='';if(!w.length)return
+  const t=document.createElement('table');const add=(c,tag)=>{const tr=t.insertRow();c.forEach(v=>{const e=document.createElement(tag);e.textContent=v;tr.append(e)})}
+  add(['Walk'].concat(MARKS.slice(1).map(m=>m+' m')),'th')
+  w.slice(-8).forEach(k=>{const r=data.filter(q=>q.walk===k),o=r.find(q=>q.mark_m===0);add([k].concat(MARKS.slice(1).map(m=>{const q=r.find(z=>z.mark_m===m);return q?hd(q,o).toFixed(2):'–'})),'td')})
+  $('tab').append(t);const p=document.createElement('p');p.textContent='The table shows the distance from mark 0 that the phone measured, in metres.';$('tab').append(p)
+}
+async function check(){
+  if(!window.isSecureContext||!navigator.xr){$('status').textContent=window.isSecureContext?'This browser has no AR support. Open the page in Google Chrome on the phone.':'This page must be opened from an https:// address, not as a downloaded file.';return}
+  let ok=false;try{ok=await navigator.xr.isSessionSupported('immersive-ar')}catch(e){}
+  $('status').textContent=ok?'This phone supports AR. Ready.':'AR is not available. Install or update "Google Play Services for AR" from the Play Store and reload.'
+  $('start').disabled=!ok
+}
+async function begin(){
+  $('msg').textContent=''
+  try{session=await navigator.xr.requestSession('immersive-ar',{requiredFeatures:['local','dom-overlay'],domOverlay:{root:$('ov')}})}catch(e){$('msg').textContent='AR did not start: '+e.message;return}
+  const c=document.createElement('canvas');gl=c.getContext('webgl',{xrCompatible:true})
+  session.addEventListener('end',()=>{$('ov').classList.remove('on');session=null;if(!saved)$('msg').textContent='Walk not saved.';show()})
+  try{await gl.makeXRCompatible();await session.updateRenderState({baseLayer:new XRWebGLLayer(session,gl)});space=await session.requestReferenceSpace('local')}catch(e){$('msg').textContent='AR did not start: '+e.message;session.end();return}
+  cur=[];buf=[];path=0;last=null;lost=0;saved=false;started=performance.now();$('ov').classList.add('on');label();session.requestAnimationFrame(frame)
+}
+function label(){$('mark').textContent=MARKS[cur.length]+' m';$('redo').disabled=!cur.length;$('live').textContent=cur.length?'Recorded: '+cur.map(r=>r.mark_m+' m').join(', '):''}
+function frame(t,f){
+  if(!session)return;session.requestAnimationFrame(frame)
+  const L=session.renderState.baseLayer;gl.bindFramebuffer(gl.FRAMEBUFFER,L.framebuffer);gl.clearColor(0,0,0,0);gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT)
+  const p=f.getViewerPose(space),ok=p&&!p.emulatedPosition
+  if(ok!==wasTracking||!$('track').dataset.s){wasTracking=ok;$('track').dataset.s=1;$('track').textContent=ok?'Tracking is good':'Tracking lost: move the phone slowly and point it at a textured area'}
+  if(!ok){lost++;buf=[];$('rec').disabled=true;return}
+  const a=p.transform.position,q=p.transform.orientation;buf.push({t,x:a.x,y:a.y,z:a.z,q:[q.x,q.y,q.z,q.w]});while(buf.length&&t-buf[0].t>1000)buf.shift()
+  if(!last)last={x:a.x,z:a.z};else{const d=Math.hypot(a.x-last.x,a.z-last.z);if(d>.05){path+=d;last={x:a.x,z:a.z}}}
+  $('rec').disabled=buf.length<15||t-buf[0].t<800
+}
+function record(){
+  if(buf.length<15)return
+  const n=buf.length,m=k=>buf.reduce((s,b)=>s+b[k],0)/n,x=m('x'),y=m('y'),z=m('z'),sp=Math.sqrt(buf.reduce((s,b)=>s+(b.x-x)**2+(b.y-y)**2+(b.z-z)**2,0)/n)*1000
+  if(sp>15){$('hint').textContent='The phone moved. Hold it still for one second and press Record again.';return}
+  const q=buf[n-1].q
+  cur.push({walk:next(),time:new Date().toISOString(),light:$('light').value,place:$('place').value,mark_m:MARKS[cur.length],x:+x.toFixed(4),y:+y.toFixed(4),z:+z.toFixed(4),qx:+q[0].toFixed(5),qy:+q[1].toFixed(5),qz:+q[2].toFixed(5),qw:+q[3].toFixed(5),spread_mm:+sp.toFixed(1),path_m:+path.toFixed(2),lost_frames:lost,seconds:+((performance.now()-started)/1000).toFixed(1),device:navigator.userAgent.replace(/,/g,';')})
+  $('hint').textContent='Recorded. Walk to the next mark.'
+  if(cur.length===MARKS.length){data=data.concat(cur);save();saved=true;$('msg').textContent='Walk saved.';session.end();return}
+  buf=[];label()
+}
+$('start').onclick=begin;$('rec').onclick=record
+$('redo').onclick=()=>{cur.pop();label();$('hint').textContent='Go back to this mark and record it again.'}
+$('stop').onclick=()=>session&&session.end()
+let arm=0;$('undo').onclick=()=>{if(!data.length)return;if(Date.now()-arm>4000){arm=Date.now();$('msg').textContent='Press again to delete the last walk.';return}arm=0;const k=next()-1;data=data.filter(r=>r.walk!==k);save();show();$('msg').textContent='Last walk deleted.'}
+$('csv').onclick=()=>{const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([text()],{type:'text/csv'}));a.download='ar_drift_readings.csv';document.body.append(a);a.click();a.remove()}
+$('copy').onclick=async()=>{$('out').hidden=false;$('out').value=text();try{await navigator.clipboard.writeText(text());$('msg').textContent='Copied.'}catch(e){$('out').select();$('msg').textContent='Select the text and copy it.'}}
+show();check()
+}
+</script></body></html>
